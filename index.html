@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Avatar Live</title>
+<style>
+:root{color-scheme:light;--ink:#1d1b3a;--paper:#fff;--act:#5b3df5}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#f1efff;--paper:#1d1b3a;--act:#8f7bff}}
+html,body{margin:0;height:100%;overflow:hidden;background:#00ff00;font:15px system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%}
+#panel{position:fixed;left:8px;right:8px;top:calc(8px + env(safe-area-inset-top));max-width:420px;max-height:70%;overflow:auto;padding:14px;border-radius:14px;background:var(--paper);color:var(--ink)}
+button{font:inherit;padding:10px 14px;margin:0 6px 8px 0;border:0;border-radius:8px;background:var(--act);color:#fff}
+label{display:block;margin:8px 0}
+input[type=range]{width:100%}
+video{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted></video>
+<div id="panel">
+  <div id="status">Tekan “Mulai kamera”. Ketuk layar untuk menyembunyikan menu.</div><br>
+  <button id="start">Mulai kamera</button><button id="cal">Atur posisi tengah</button>
+  <label><input type="checkbox" id="flip"> Balik arah kepala</label>
+  <label>Kepekaan mulut<input type="range" id="sens" min="1" max="5" step="0.1" value="2.5"></label>
+  <label>Gambar latar (kosong = hijau)<input type="file" id="bg" accept="image/*"></label>
+  <details>
+    <summary>Pakai karakter sendiri (4 PNG transparan)</summary>
+    <label>Mata terbuka, mulut tertutup<input type="file" data-k="00" accept="image/png"></label>
+    <label>Mata terbuka, mulut terbuka<input type="file" data-k="01" accept="image/png"></label>
+    <label>Mata tertutup, mulut tertutup<input type="file" data-k="10" accept="image/png"></label>
+    <label>Mata tertutup, mulut terbuka<input type="file" data-k="11" accept="image/png"></label>
+  </details>
+</div>
+<script type="module">
+const $=id=>document.getElementById(id);
+const cv=$('c'),g=cv.getContext('2d'),video=$('v'),imgs={};
+let bg=null,face=null,rawYaw=0,zero=0,yaw=0,mouth=0,blink=false,seen=0,last=-1;
+
+function load(file,done){const i=new Image();i.onload=()=>done(i);i.src=URL.createObjectURL(file)}
+$('bg').onchange=e=>{const f=e.target.files[0];if(f)load(f,i=>bg=i);else bg=null};
+document.querySelectorAll('[data-k]').forEach(el=>el.onchange=()=>{if(el.files[0])load(el.files[0],i=>imgs[el.dataset.k]=i)});
+cv.onclick=()=>$('panel').hidden=!$('panel').hidden;
+$('cal').onclick=()=>zero=rawYaw;
+
+$('start').onclick=async()=>{
+  const say=t=>$('status').textContent=t;
+  $('start').disabled=true;
+  try{
+    say('Membuka kamera…');
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480}});
+    await video.play();
+    say('Memuat pelacak wajah (butuh internet)…');
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {FaceLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+    const make=delegate=>FaceLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate},
+      runningMode:'VIDEO',numFaces:1,outputFaceBlendshapes:true,outputFacialTransformationMatrixes:true});
+    face=await make('GPU').catch(()=>make('CPU'));
+    say('Jalan. Hadap depan, tekan “Atur posisi tengah”, lalu ketuk layar.');
+    navigator.wakeLock?.request('screen').catch(()=>{});
+  }catch(err){
+    say('Gagal mulai: '+err.message+'. Pastikan dibuka lewat https, izin kamera aktif, dan internet tersambung.');
+    $('start').disabled=false;
+  }
+};
+
+function track(){
+  if(!face||video.currentTime===last)return;
+  last=video.currentTime;
+  const r=face.detectForVideo(video,performance.now());
+  if(!r.faceBlendshapes?.length)return;
+  seen=performance.now();
+  const s=Object.fromEntries(r.faceBlendshapes[0].categories.map(c=>[c.categoryName,c.score]));
+  blink=(s.eyeBlinkLeft+s.eyeBlinkRight)/2>0.45;
+  const target=Math.min(1,Math.max(0,s.jawOpen-0.03)*$('sens').value);
+  mouth+=(target-mouth)*0.6;
+  const m=r.facialTransformationMatrixes[0].data;
+  rawYaw=Math.atan2(m[8],m[10]);
+}
+
+function shape(color,fn){g.fillStyle=color;g.beginPath();fn();g.fill()}
+const oval=(c,x,y,rx,ry)=>shape(c,()=>g.ellipse(x,y,rx,ry,0,0,7));
+
+// Karakter bawaan, digambar di bidang 600 x 600. t = arah kepala, -1 sampai 1
+function drawDefault(t){
+  oval('#33245c',300-t*22,270,172,190);                       // rambut belakang
+  shape('#e8b08c',()=>g.rect(268,360,64,100));                // leher
+  shape('#ff6b5e',()=>{g.moveTo(110,600);g.quadraticCurveTo(130,430,265,425);g.lineTo(300,465);g.lineTo(335,425);g.quadraticCurveTo(470,430,490,600)}); // baju
+  oval('#f5c4a1',172-t*-18,285,22,32);oval('#f5c4a1',428+t*18,285,22,32); // telinga
+  oval('#ffd4b0',300+t*8,270,132,150);                        // wajah
+  const x=300+t*48;
+  for(const d of [-55,55]){
+    const w=1-Math.max(0,t*Math.sign(d))*0.35;                // mata sisi jauh menyempit
+    if(blink){g.strokeStyle='#33245c';g.lineWidth=6;g.beginPath();g.arc(x+d,260,22*w,0.15*Math.PI,0.85*Math.PI);g.stroke()}
+    else{oval('#fff',x+d,270,24*w,28);oval('#2b7a78',x+d+t*6,273,15*w,20);oval('#fff',x+d+t*6+6,263,5,6)}
+    oval('#ff9a9a66',x+d*1.45,320,20*w,11);
+  }
+  oval('#e8a785',x+t*10,307,6,9);                             // hidung
+  if(mouth>0.08){oval('#7a2638',x,347,27-mouth*5,5+mouth*27);oval('#ff7d8b',x,347+mouth*18,15,mouth*9)}
+  else{g.strokeStyle='#7a2638';g.lineWidth=5;g.beginPath();g.arc(x,330,27,0.25*Math.PI,0.75*Math.PI);g.stroke()}
+  shape('#46337c',()=>{g.moveTo(162,270);g.bezierCurveTo(150,70,450,70,438,270);g.quadraticCurveTo(400,180,340+t*40,165);g.quadraticCurveTo(300+t*40,235,190,235);g.quadraticCurveTo(170,245,162,270)}); // poni
+}
+
+function frame(now){
+  track();
+  const lost=!face||now-seen>800;
+  if(lost){mouth*=0.8;blink=now%4000<130;rawYaw*=0.9}
+  let t=Math.max(-1,Math.min(1,(rawYaw-(lost?0:zero))/0.6));
+  if($('flip').checked)t=-t;
+  yaw+=(t-yaw)*0.25;
+  const W=cv.width=innerWidth*devicePixelRatio,H=cv.height=innerHeight*devicePixelRatio;
+  if(bg){const k=Math.max(W/bg.width,H/bg.height);g.drawImage(bg,(W-bg.width*k)/2,(H-bg.height*k)/2,bg.width*k,bg.height*k)}
+  else{g.fillStyle='#00ff00';g.fillRect(0,0,W,H)}
+  const k=Math.min(W,H)/600;
+  g.translate(W/2-300*k,H-600*k);g.scale(k,k);
+  const custom=imgs[(blink?'1':'0')+(mouth>0.2?'1':'0')]||imgs['00'];
+  if(custom){
+    const s=Math.min(600/custom.width,600/custom.height),w=custom.width*s,h=custom.height*s;
+    g.translate(300+yaw*30,600);g.transform(1-Math.abs(yaw)*0.06,0,-yaw*0.05,1,0,0);
+    g.drawImage(custom,-w/2,-h,w,h);
+  }else drawDefault(yaw);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
